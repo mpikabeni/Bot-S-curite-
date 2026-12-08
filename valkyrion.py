@@ -13,12 +13,15 @@ Variables d'environnement :
 """
 import asyncio
 import html
+import io
+import json
 import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
+from PIL import Image, ImageDraw, ImageFont
 from telegram import (
     BotCommand, BotCommandScopeChat, BotCommandScopeChatAdministrators, ChatMember, ChatPermissions,
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update,
@@ -45,6 +48,23 @@ if ADMIN_CHAT_ID == GROUP_ID:
 
 VERIFY_TIMEOUT_MIN = 15        # temps pour envoyer les preuves avant expulsion
 MIN_PHOTOS, MAX_PHOTOS = 1, 5  # nombre de captures demandées
+SECURITY_OPTIONS = {
+    "questions": "Questions sur le but",
+    "preuves": "Captures d'écran",
+    "blacklist": "Arnaqueurs connus refusés",
+    "antibot": "Bots non autorisés bannis",
+    "doublons": "Alerte preuves suspectes",
+    "essai": "Période d'essai (texte seul)",
+}
+DEFAULT_SECURITY = "questions,preuves,blacklist,antibot,doublons"
+FEATURES = {x.strip() for x in os.getenv("SECURITY", DEFAULT_SECURITY).split(",")}
+PROBATION_HOURS = int(os.getenv("PROBATION_HOURS", "24")) if "essai" in FEATURES else 0
+CLONE_PUBLIC = os.getenv("CLONE_PUBLIC", "1") == "1"  # 0 = clonage réservé au créateur
+QUESTIONS = [
+    "Quel est votre but dans ce groupe ?",
+    "Comment avez-vous connu le groupe ?",
+    "Quelle est votre activité (et vos canaux, si vous en avez) ?",
+]
 
 SUSPICIOUS_NAME = re.compile(
     r"(admin|support|official|officiel|binance|crypto|trader|invest|forex|"
@@ -65,6 +85,7 @@ CREATE TABLE IF NOT EXISTS pending (
     deadline    TIMESTAMPTZ NOT NULL
 );
 ALTER TABLE pending ADD COLUMN IF NOT EXISTS via_request BOOLEAN DEFAULT FALSE;
+ALTER TABLE pending ADD COLUMN IF NOT EXISTS answers TEXT[] DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS members (
     uid      BIGINT PRIMARY KEY,
     username TEXT,
@@ -90,6 +111,10 @@ CREATE TABLE IF NOT EXISTS warns (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS warns_uid_idx ON warns (uid);
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS lifted BOOLEAN DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS probation (uid BIGINT PRIMARY KEY, until TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS proofs (file_uid TEXT, uid BIGINT, PRIMARY KEY (file_uid, uid));
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
@@ -185,6 +210,107 @@ async def delete_msg(ctx, chat_id, msg_id):
         pass
 
 
+# ───────────────────── ANIMATIONS ─────────────────────
+ANIMS = {  # nom : (titre, sous-titre, couleur)
+    "scan": ("VALKYRION", "Scan en cours...", (0, 220, 255)),
+    "ok": ("FEU VERT", "Bienvenue dans le groupe", (40, 255, 140)),
+    "ban": ("STOP", "Menace hors du groupe", (255, 55, 80)),
+}
+
+
+def make_gif(title: str, sub: str, color, frames: int = 30) -> bytes:
+    """Radar tournant, bouclier pulsant, ligne de scan et barre de chargement."""
+    w, h, cx, cy = 480, 270, 240, 100
+    big, small = ImageFont.load_default(size=34), ImageFont.load_default(size=18)
+    dim = lambda k: tuple(int(c * k) for c in color)
+    out = []
+    for i in range(frames):
+        t = i / frames
+        im = Image.new("RGB", (w, h), (6, 10, 22))
+        d = ImageDraw.Draw(im)
+        for x in range(0, w, 30):
+            d.line([(x, 0), (x, h)], fill=dim(0.10))
+        for y in range((i * 2) % 30, h, 30):
+            d.line([(0, y), (w, y)], fill=dim(0.10))
+        for k in range(3):  # ondes
+            r = 30 + ((t + k / 3) % 1) * 100
+            d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=dim(1 - (r - 30) / 110), width=2)
+        for k in range(8):  # traînée du radar
+            a = t * 360 - k * 7
+            d.pieslice([cx - 75, cy - 75, cx + 75, cy + 75], a - 7, a, fill=dim(0.45 - k * 0.05))
+        p = 1 + (0.08 if i % 10 < 5 else 0)
+        shield = [(0, -48), (40, -32), (34, 18), (0, 48), (-34, 18), (-40, -32)]
+        d.polygon([(cx + x * p, cy + y * p) for x, y in shield], fill=(6, 10, 22), outline=color, width=5)
+        d.text((cx, cy), "V", font=big, fill=color, anchor="mm")
+        d.line([(0, t * h), (w, t * h)], fill=dim(0.6), width=2)
+        d.text((cx, 190), title, font=big, fill=color, anchor="mm")
+        d.text((cx, 222), sub, font=small, fill=(210, 220, 235), anchor="mm")
+        d.rectangle([90, 244, 390, 252], outline=dim(0.5))
+        d.rectangle([90, 244, 90 + 300 * (i + 1) / frames, 252], fill=color)
+        out.append(im)
+    buf = io.BytesIO()
+    out[0].save(buf, "GIF", save_all=True, append_images=out[1:], duration=70, loop=0)
+    return buf.getvalue()
+
+
+async def send_fx(ctx, chat_id, kind: str, caption: str, **kwargs):
+    """Envoie une animation ; si Telegram la refuse, envoie le texte seul."""
+    cache = ctx.application.bot_data.setdefault("fx", {})
+    try:
+        if kind not in cache:
+            cache[kind] = await asyncio.to_thread(make_gif, *ANIMS[kind])
+        m = await ctx.bot.send_animation(
+            chat_id, cache[kind], filename=f"{kind}.gif", caption=caption,
+            parse_mode=ParseMode.HTML, **kwargs)
+        if m.animation:
+            cache[kind] = m.animation.file_id  # réutilisé : envoi instantané
+        return m
+    except Exception as e:
+        log.warning("animation %s: %s", kind, e)
+        return await ctx.bot.send_message(chat_id, caption, parse_mode=ParseMode.HTML, **kwargs)
+
+
+async def animate_submit(q):
+    try:
+        for pct, label in ((20, "Chiffrement"), (60, "Transfert"), (100, "Réception")):
+            bar = "▰" * (pct // 10) + "▱" * (10 - pct // 10)
+            await q.edit_message_text(f"🛰 {label}…\n{bar} {pct}%")
+            await asyncio.sleep(0.8)
+        await q.edit_message_text("✅ Dossier transmis aux admins. Patientez pour la décision.")
+    except BadRequest as e:
+        log.info("animation envoi : %s", e)
+
+
+# ───────────────── SÉCURITÉ DES NOUVEAUX ─────────────────
+def probation_perms() -> ChatPermissions:
+    """Texte et réactions seulement : ni médias, ni liens, ni invitations."""
+    return ChatPermissions(**{**no_perms().to_dict(),
+                              "can_send_messages": True, "can_react_to_messages": True})
+
+
+async def start_probation(ctx, uid: int):
+    if PROBATION_HOURS <= 0:
+        await unlock_user(ctx, uid)
+        return
+    until = datetime.now(timezone.utc) + timedelta(hours=PROBATION_HOURS)
+    await ctx.bot.restrict_chat_member(
+        GROUP_ID, uid, permissions=probation_perms(), until_date=until,
+        use_independent_chat_permissions=True)
+    await db(ctx).execute(
+        "INSERT INTO probation (uid, until) VALUES ($1,$2) "
+        "ON CONFLICT (uid) DO UPDATE SET until=$2", uid, until)
+
+
+async def is_blacklisted(ctx, uid: int) -> bool:
+    return "blacklist" in FEATURES and bool(await db(ctx).fetchval(
+        "SELECT 1 FROM reports WHERE target_id=$1 AND NOT lifted LIMIT 1", uid))
+
+
+def has_link_or_forward(msg) -> bool:
+    ents = list(msg.entities or []) + list(msg.caption_entities or [])
+    return msg.forward_origin is not None or any(e.type in ("url", "text_link") for e in ents)
+
+
 # ───────────────────── ARRIVÉE D'UN MEMBRE ─────────────────────
 def in_chat(m) -> bool:
     """Vrai si la personne est réellement présente (un « restreint » peut être parti)."""
@@ -207,7 +333,7 @@ async def open_verification(ctx, user, via_request: bool):
         """INSERT INTO pending (uid, name, score, photos, join_msg_id, submitted, deadline, via_request)
            VALUES ($1,$2,$3,'{}',NULL,FALSE,$4,$5)
            ON CONFLICT (uid) DO UPDATE SET name=$2, score=$3, photos='{}',
-           join_msg_id=NULL, submitted=FALSE, deadline=$4, via_request=$5""",
+           join_msg_id=NULL, submitted=FALSE, deadline=$4, via_request=$5, answers='{}'""",
         uid, user.full_name, score, deadline, via_request)
     nd = ctx.application.bot_data.get("next_deadline")
     if nd is None or deadline < nd:
@@ -220,9 +346,11 @@ async def open_verification(ctx, user, via_request: bool):
         f"👤 {esc(user.full_name)} ({esc(uname)})\n🆔 <code>{uid}</code>\n"
         f"📊 Risque : {risk_label(score)} (score {score})\n"
         + ("• " + "\n• ".join(map(esc, why)) if why else "• Rien d'anormal détecté")
-        + f"\n⏳ En attente de preuves ({VERIFY_TIMEOUT_MIN} min)."
+        + f"\n⏳ En attente de ses réponses ({VERIFY_TIMEOUT_MIN} min)."
     )
     await notify_admins(ctx, report, reply_markup=decision_kb(uid))
+    if not FEATURES & {"questions", "preuves"}:  # rien à demander : décision directe
+        await db(ctx).execute("UPDATE pending SET submitted=TRUE WHERE uid=$1", uid)
 
 
 def decision_kb(uid: int) -> InlineKeyboardMarkup:
@@ -237,9 +365,14 @@ async def on_join_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     req = update.chat_join_request
     if req.chat.id != GROUP_ID:
         return
+    if await is_blacklisted(ctx, req.from_user.id):
+        await ctx.bot.decline_chat_join_request(GROUP_ID, req.from_user.id)
+        await notify_admins(ctx, f"⛔ Arnaqueur connu <code>{req.from_user.id}</code> : demande refusée.")
+        return
     await open_verification(ctx, req.from_user, via_request=True)
     try:
-        await ctx.bot.send_message(req.user_chat_id, VERIFY_TEXT, parse_mode=ParseMode.HTML)
+        await send_fx(ctx, req.user_chat_id, "scan", VERIFY_TEXT)
+        await ask_next(ctx, req.from_user.id)
     except Exception as e:
         log.warning("MP %s: %s", req.from_user.id, e)
         await notify_admins(ctx, f"⚠️ Impossible d'écrire à <code>{req.from_user.id}</code> en privé.")
@@ -262,7 +395,7 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if user.is_bot:
-        if not await is_group_admin(ctx, cmu.from_user.id):
+        if "antibot" in FEATURES and not await is_group_admin(ctx, cmu.from_user.id):
             await kick(ctx, uid, ban=True)
             await notify_admins(ctx, f"🤖 Bot <b>{esc(user.full_name)}</b> ajouté par un non-admin : banni.")
         return
@@ -273,6 +406,12 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if await is_group_admin(ctx, uid):
         return
 
+    added_by_admin = cmu.from_user.id != uid and await is_group_admin(ctx, cmu.from_user.id)
+    if not added_by_admin and await is_blacklisted(ctx, uid):
+        await kick(ctx, uid, ban=True)
+        await notify_admins(ctx, f"⛔ Arnaqueur connu <code>{uid}</code> : banni à son retour.")
+        return
+
     try:
         await lock_user(ctx, uid)  # mute immédiat
     except Exception as e:
@@ -281,11 +420,10 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await open_verification(ctx, user, via_request=False)
 
     # Ajout direct : un court message est nécessaire pour que le membre trouve le bot
-    msg = await ctx.bot.send_message(
-        GROUP_ID,
-        f"🛡 <a href='tg://user?id={uid}'>{esc(user.first_name)}</a>, "
-        "vérification requise pour pouvoir écrire.",
-        parse_mode=ParseMode.HTML,
+    msg = await send_fx(
+        ctx, GROUP_ID, "scan",
+        f"🛡 <a href='tg://user?id={uid}'>{esc(user.first_name)}</a>\n"
+        "<blockquote>🔒 Vérification requise pour pouvoir écrire.</blockquote>",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
             "🔐 Commencer la vérification",
             url=f"https://t.me/{ctx.bot.username}?start=verify")]]),
@@ -315,7 +453,7 @@ async def check_expired(ctx: ContextTypes.DEFAULT_TYPE):
         await ctx.bot.send_message(
             ADMIN_CHAT_ID,
             f"⌛ <b>{esc(p['name'])}</b> (<code>{uid}</code>) refusé / expulsé : "
-            "preuves non fournies à temps.", parse_mode=ParseMode.HTML)
+            "dossier non envoyé à temps.", parse_mode=ParseMode.HTML)
     ctx.application.bot_data["next_deadline"] = await db(ctx).fetchval(
         "SELECT min(deadline) FROM pending WHERE NOT submitted")
 
@@ -331,14 +469,98 @@ async def set_private_menu(bot, uid: int):
 # ───────────────────── TEST EN MESSAGE PRIVÉ ─────────────────────
 VERIFY_TEXT = (
     "🛡 <b>Valkyrion — Vérification</b>\n\n"
-    "Pour rejoindre le groupe, prouvez que vous possédez bien des canaux Telegram.\n\n"
-    f"📸 Envoyez <b>{MIN_PHOTOS} à {MAX_PHOTOS} captures d'écran</b> montrant :\n"
-    "• vos canaux (liste ou page du canal)\n"
-    "• votre statut de propriétaire/admin visible\n\n"
-    f"⏳ Vous avez {VERIFY_TIMEOUT_MIN} minutes. Une fois les photos envoyées, "
-    "appuyez sur « Envoyer aux admins ».\n"
-    "⚠️ Toute fausse preuve entraîne un bannissement."
+    + (f"💬 Répondez à {len(QUESTIONS)} questions.\n" if "questions" in FEATURES else "")
+    + (f"📸 Envoyez {MIN_PHOTOS} à {MAX_PHOTOS} captures montrant vos canaux et votre statut "
+       "de propriétaire/admin.\n" if "preuves" in FEATURES else "")
+    + f"⏳ Vous avez {VERIFY_TIMEOUT_MIN} minutes. Les admins prendront la décision."
 )
+
+
+def submit_kb(uid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📤 Envoyer aux admins",
+                                                       callback_data=f"submit:{uid}")]])
+
+
+async def ask_next(ctx, uid: int):
+    """Pose la question suivante, puis demande les preuves ou propose l'envoi."""
+    p = await db(ctx).fetchrow("SELECT * FROM pending WHERE uid=$1", uid)
+    if not p or p["submitted"]:
+        return
+    n = len(p["answers"])
+    if "questions" in FEATURES and n < len(QUESTIONS):
+        await ctx.bot.send_message(uid, f"❓ Question {n + 1}/{len(QUESTIONS)}\n{QUESTIONS[n]}")
+    elif "preuves" in FEATURES and len(p["photos"]) < MIN_PHOTOS:
+        await ctx.bot.send_message(uid, "📸 Envoyez maintenant vos captures d'écran.")
+    else:
+        await ctx.bot.send_message(uid, "✅ Tout est prêt.", reply_markup=submit_kb(uid))
+
+
+async def on_private_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    p = await db(ctx).fetchrow("SELECT * FROM pending WHERE uid=$1", uid)
+    if not p or p["submitted"] or "questions" not in FEATURES or len(p["answers"]) >= len(QUESTIONS):
+        return
+    await db(ctx).execute("UPDATE pending SET answers = array_append(answers, $2) WHERE uid=$1",
+                          uid, update.message.text[:500])
+    await ask_next(ctx, uid)
+
+
+def answers_report(p) -> str:
+    text = "\n\n".join(f"❓ <b>{esc(q)}</b>\n💬 {esc(a)}" for q, a in zip(QUESTIONS, p["answers"]))
+    joined = " ".join(p["answers"])
+    flags = []
+    if LINK_IN_NAME.search(joined):
+        flags.append("lien ou @ dans les réponses")
+    if re.search(r"(invest|profit|forex|crypto|gain|argent)", joined, re.I):
+        flags.append("vocabulaire d'argent / investissement")
+    return text + (f"\n\n🚩 À vérifier : {', '.join(flags)}" if flags else "")
+
+
+# ───────────────────── CLONAGE ─────────────────────
+def clone_kb(chosen: set) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(f"{'✅' if k in chosen else '⬜'} {label}", callback_data=f"clone:{k}")]
+            for k, label in SECURITY_OPTIONS.items()]
+    rows.append([InlineKeyboardButton("🧬 Générer mon bot", callback_data="clone:go")])
+    return InlineKeyboardMarkup(rows)
+
+
+def may_clone(uid: int) -> bool:
+    return CLONE_PUBLIC or uid == OWNER_ID
+
+
+async def cmd_cloner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not may_clone(update.effective_user.id):
+        await update.message.reply_text("⛔ Clonage réservé au créateur.")
+        return
+    chosen = ctx.user_data["clone"] = set(DEFAULT_SECURITY.split(","))
+    await update.message.reply_text("🧬 Choisissez les protections de votre bot :",
+                                    reply_markup=clone_kb(chosen))
+
+
+async def on_clone_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not may_clone(q.from_user.id):
+        await q.answer("Réservé au créateur.", show_alert=True)
+        return
+    await q.answer()
+    key = q.data.split(":")[1]
+    chosen = ctx.user_data.setdefault("clone", set(DEFAULT_SECURITY.split(",")))
+    if key in SECURITY_OPTIONS:
+        chosen ^= {key}
+        await q.edit_message_reply_markup(clone_kb(chosen))
+        return
+    # Aucun secret ni donnée de ce bot n'est copié : seulement le code
+    config = ("BOT_TOKEN=\nGROUP_ID=\nADMIN_CHAT_ID=\nOWNER_ID=\nDATABASE_URL=\n"
+              f"SECURITY={','.join(k for k in SECURITY_OPTIONS if k in chosen) or 'aucune'}\n")
+    reqs = "python-telegram-bot[job-queue,webhooks]>=22.8,<23\nasyncpg\nPillow>=10.1\n"
+    with open(__file__, "rb") as source:
+        await ctx.bot.send_document(q.from_user.id, source, filename="valkyrion.py")
+    await ctx.bot.send_document(q.from_user.id, reqs.encode(), filename="requirements.txt")
+    await ctx.bot.send_document(q.from_user.id, config.encode(), filename="config.env")
+    await q.edit_message_text(
+        "🧬 Clone prêt.\n1. Créez un bot avec @BotFather.\n2. Créez VOTRE base Neon.\n"
+        "3. Sur Render, ajoutez les variables de config.env remplies.\n"
+        "4. Ajoutez le bot comme admin de votre groupe, puis tapez /diag.")
 
 
 async def start_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -348,15 +570,16 @@ async def start_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🛡 Valkyrion — tapez /aide pour ouvrir le menu admin.")
         return
     if not await db(ctx).fetchval("SELECT 1 FROM pending WHERE uid=$1", uid):
-        await update.message.reply_text("Aucune vérification en cours pour vous.")
+        await update.message.reply_text("Aucune vérification en cours. Pour créer votre propre bot : /cloner")
         return
-    await update.message.reply_text(VERIFY_TEXT, parse_mode=ParseMode.HTML)
+    await send_fx(ctx, uid, "scan", VERIFY_TEXT)
+    await ask_next(ctx, uid)
 
 
 async def on_private_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     p = await db(ctx).fetchrow("SELECT * FROM pending WHERE uid=$1", uid)
-    if not p or p["submitted"]:
+    if not p or p["submitted"] or "preuves" not in FEATURES:
         return
     if len(p["photos"]) >= MAX_PHOTOS:
         await update.message.reply_text(f"Maximum {MAX_PHOTOS} photos atteint.")
@@ -365,6 +588,15 @@ async def on_private_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "UPDATE pending SET photos = array_append(photos, $2) WHERE uid=$1",
         uid, update.message.photo[-1].file_id)
     n = len(p["photos"]) + 1
+    file_uid = update.message.photo[-1].file_unique_id
+    other = await db(ctx).fetchval(
+        "SELECT uid FROM proofs WHERE file_uid=$1 AND uid<>$2 LIMIT 1", file_uid, uid)
+    await db(ctx).execute(
+        "INSERT INTO proofs (file_uid, uid) VALUES ($1,$2) ON CONFLICT DO NOTHING", file_uid, uid)
+    if other and "doublons" in FEATURES:
+        await notify_admins(ctx, f"🚩 <code>{uid}</code> envoie une image déjà fournie par <code>{other}</code>.")
+    if "doublons" in FEATURES and update.message.forward_origin is not None:
+        await notify_admins(ctx, f"🚩 La preuve de <code>{uid}</code> est un message transféré.")
     await update.message.reply_text("📥 Photo reçue.", reply_markup=InlineKeyboardMarkup(
         [[InlineKeyboardButton(f"📤 Envoyer aux admins ({n})", callback_data=f"submit:{uid}")]]))
 
@@ -379,26 +611,32 @@ async def on_submit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not p or p["submitted"]:
         await q.answer()
         return
-    if len(p["photos"]) < MIN_PHOTOS:
+    if "questions" in FEATURES and len(p["answers"]) < len(QUESTIONS):
+        await q.answer("Répondez d'abord à toutes les questions.", show_alert=True)
+        return
+    if "preuves" in FEATURES and len(p["photos"]) < MIN_PHOTOS:
         await q.answer("Envoyez d'abord au moins une photo.", show_alert=True)
         return
     await q.answer()
 
     media = [InputMediaPhoto(fid, caption=(f"📸 Preuves de {p['name']} ({uid})" if i == 0 else None))
              for i, fid in enumerate(p["photos"])]
-    if len(p["photos"]) == 1:
+    if not p["photos"]:
+        pass
+    elif len(p["photos"]) == 1:
         await ctx.bot.send_photo(ADMIN_CHAT_ID, p["photos"][0],
                                  caption=f"📸 Preuve de {p['name']} ({uid})")
     else:
         await ctx.bot.send_media_group(ADMIN_CHAT_ID, media)
     await ctx.bot.send_message(
         ADMIN_CHAT_ID,
-        f"📬 <b>{esc(p['name'])}</b> (<code>{uid}</code>) a envoyé ses preuves. Décision ?",
+        f"📬 <b>{esc(p['name'])}</b> (<code>{uid}</code>)\n📊 Analyse : {risk_label(p['score'])}\n\n"
+        f"{answers_report(p)}\n\nDécision ?",
         parse_mode=ParseMode.HTML,
         reply_markup=decision_kb(uid))
     # marqué « envoyé » seulement après réception par les admins
     await db(ctx).execute("UPDATE pending SET submitted=TRUE WHERE uid=$1", uid)
-    await q.edit_message_text("✅ Preuves transmises aux admins. Patientez pour la décision.")
+    ctx.application.create_task(animate_submit(q))  # sans bloquer le bot
 
 
 # ───────────────────── DÉCISION ADMIN ─────────────────────
@@ -419,8 +657,13 @@ async def on_decision(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if p["via_request"]:
                 approved.add(uid)
                 await ctx.bot.approve_chat_join_request(GROUP_ID, uid)
-            else:
-                await unlock_user(ctx, uid)
+            try:
+                if PROBATION_HOURS > 0 or not p["via_request"]:  # sinon : membre normal, intact
+                    await start_probation(ctx, uid)
+            except Exception as e:
+                if not p["via_request"]:
+                    raise
+                await notify_admins(ctx, f"⚠️ <code>{uid}</code> admis sans période d'essai : {esc(e)}")
         else:
             if p["via_request"]:
                 await ctx.bot.decline_chat_join_request(GROUP_ID, uid)
@@ -432,13 +675,16 @@ async def on_decision(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "ok":
-        notice = "✅ Vérification validée. Bienvenue dans le groupe !"
+        notice = "✅ <b>Vérification validée.</b> Bienvenue dans le groupe !"
+        if PROBATION_HOURS > 0:
+            notice += (f"\n⏱ Pendant {PROBATION_HOURS} h : texte et réactions uniquement "
+                       "(pas de médias, liens ni transferts).")
         verdict = f"✅ Approuvé par {esc(q.from_user.full_name)}"
     else:
         notice = "🚫 Vérification refusée."
         verdict = f"🚫 Banni par {esc(q.from_user.full_name)}"
     try:
-        await ctx.bot.send_message(uid, notice)
+        await send_fx(ctx, uid, "ok" if action == "ok" else "ban", notice)
     except Exception:
         pass
 
@@ -578,6 +824,7 @@ async def cmd_deban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.effective_message.reply_text(f"⚠️ Échec : {e}")
         return
+    await db(ctx).execute("UPDATE reports SET lifted=TRUE WHERE target_id=$1", t[0])
     await done(update, ctx, f"✅ {who(t[0], t[1])} débanni.")
 
 
@@ -644,7 +891,7 @@ def no_perms() -> ChatPermissions:
         can_send_messages=False, can_send_audios=False, can_send_documents=False,
         can_send_photos=False, can_send_videos=False, can_send_video_notes=False,
         can_send_voice_notes=False, can_send_polls=False, can_send_other_messages=False,
-        can_add_web_page_previews=False, can_invite_users=False)
+        can_add_web_page_previews=False, can_invite_users=False, can_react_to_messages=False)
 
 
 def default_perms() -> ChatPermissions:
@@ -652,7 +899,7 @@ def default_perms() -> ChatPermissions:
         can_send_messages=True, can_send_audios=True, can_send_documents=True,
         can_send_photos=True, can_send_videos=True, can_send_video_notes=True,
         can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True,
-        can_add_web_page_previews=True, can_invite_users=True)
+        can_add_web_page_previews=True, can_invite_users=True, can_react_to_messages=True)
 
 
 async def admin_only(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -833,6 +1080,7 @@ async def cmd_unmute(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.effective_message.reply_text(f"⚠️ Échec : {e}")
         return
+    await db(ctx).execute("DELETE FROM probation WHERE uid=$1", tid)
     await done(update, ctx, f"🔊 {who(tid, tname)} (<code>{tid}</code>) peut de nouveau écrire.")
 
 
@@ -1012,7 +1260,7 @@ async def build_pending_text(ctx) -> str:
     lines = []
     for p in rows:
         left = max(int((p["deadline"] - now).total_seconds() // 60), 0)
-        state = "📬 preuves envoyées" if p["submitted"] else f"⏳ {left} min restantes"
+        state = "📬 dossier envoyé" if p["submitted"] else f"⏳ {left} min restantes"
         lines.append(f"• {esc(p['name'])} (<code>{p['uid']}</code>) — risque {risk_label(p['score'])} — {state}")
     return "⏳ <b>Vérifications en attente</b>\n\n" + "\n".join(lines)
 
@@ -1094,14 +1342,23 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Groupe ──
 async def set_group_lock(ctx, locked: bool):
+    """Sauvegarde en base les permissions exactes du groupe, puis les restaure telles quelles."""
+    current = (await ctx.bot.get_chat(GROUP_ID)).permissions
     if locked:
-        chat = await ctx.bot.get_chat(GROUP_ID)
-        if chat.permissions and chat.permissions.can_send_messages:
-            ctx.application.bot_data["saved_perms"] = chat.permissions  # pour /unlock
-        await ctx.bot.set_chat_permissions(GROUP_ID, no_perms())
+        if current and current.can_send_messages:
+            await db(ctx).execute(
+                "INSERT INTO settings (key, value) VALUES ('perms',$1) "
+                "ON CONFLICT (key) DO UPDATE SET value=$1", json.dumps(current.to_dict()))
+        perms = ChatPermissions(**{**no_perms().to_dict(), "can_react_to_messages": True})
     else:
-        perms = ctx.application.bot_data.pop("saved_perms", None) or default_perms()
-        await ctx.bot.set_chat_permissions(GROUP_ID, perms)
+        saved = await db(ctx).fetchval("SELECT value FROM settings WHERE key='perms'")
+        if saved:
+            perms = ChatPermissions(**json.loads(saved))
+        elif current and current.can_send_messages:  # pas verrouillé : on ne retire rien
+            perms = ChatPermissions(**{**current.to_dict(), "can_react_to_messages": True})
+        else:
+            perms = default_perms()
+    await ctx.bot.set_chat_permissions(GROUP_ID, perms, use_independent_chat_permissions=True)
 
 
 async def cmd_lock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1442,7 +1699,10 @@ async def on_group_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # Un membre non vérifié qui parviendrait à écrire : message supprimé
     if await db(ctx).fetchval("SELECT 1 FROM pending WHERE uid=$1", uid):
         await delete_msg(ctx, GROUP_ID, msg.message_id)
-    # Liens, transferts et discussions sur les arnaques : AUCUNE restriction.
+    elif PROBATION_HOURS > 0 and has_link_or_forward(msg) and await db(ctx).fetchval(
+            "SELECT 1 FROM probation WHERE uid=$1 AND until > now()", uid):
+        await delete_msg(ctx, GROUP_ID, msg.message_id)
+    # Anciens membres : AUCUNE restriction (liens, transferts, discussions).
 
 
 async def on_foreign_chat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1497,6 +1757,9 @@ def main():
     app.add_handler(ChatJoinRequestHandler(on_join_request, chat_id=GROUP_ID))
     app.add_handler(CommandHandler("start", start_private, filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("arnaque", cmd_arnaque))
+    app.add_handler(CommandHandler("cloner", cmd_cloner, filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
+    app.add_handler(CallbackQueryHandler(on_clone_cb, pattern=r"^clone:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE, on_private_text))
     app.add_handler(CommandHandler("deban", cmd_deban))
     app.add_handler(CommandHandler(["aide", "help", "admin"], cmd_aide))
     app.add_handler(CommandHandler("diag", cmd_diag))
