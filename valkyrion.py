@@ -12,18 +12,22 @@ Variables d'environnement :
                     via RENDER_EXTERNAL_URL. Absent => mode polling (Background Worker)
 """
 import asyncio
+import base64
+import hashlib
 import html
 import io
 import json
 import logging
 import os
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
+from cryptography.fernet import Fernet
 from PIL import Image, ImageDraw, ImageFont
 from telegram import (
-    BotCommand, BotCommandScopeChat, BotCommandScopeChatAdministrators, ChatMember, ChatPermissions,
+    Bot, BotCommand, BotCommandScopeChat, BotCommandScopeChatAdministrators, ChatMember, ChatPermissions,
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update,
 )
 from telegram.constants import ParseMode
@@ -59,7 +63,12 @@ SECURITY_OPTIONS = {
 DEFAULT_SECURITY = "questions,preuves,blacklist,antibot,doublons"
 FEATURES = {x.strip() for x in os.getenv("SECURITY", DEFAULT_SECURITY).split(",")}
 PROBATION_HOURS = int(os.getenv("PROBATION_HOURS", "24")) if "essai" in FEATURES else 0
-CLONE_PUBLIC = os.getenv("CLONE_PUBLIC", "1") == "1"  # 0 = clonage réservé au créateur
+IS_CLONE = os.getenv("IS_CLONE") == "1"
+DB_SCHEMA = os.getenv("DB_SCHEMA")  # espace de données séparé pour chaque clone
+MAX_CLONES = int(os.getenv("MAX_CLONES", "3"))  # chaque clone consomme de la mémoire
+# Les tokens des clones sont chiffrés en base
+CIPHER = Fernet(base64.urlsafe_b64encode(
+    hashlib.sha256((os.getenv("CLONE_KEY") or BOT_TOKEN).encode()).digest()))
 QUESTIONS = [
     "Quel est votre but dans ce groupe ?",
     "Comment avez-vous connu le groupe ?",
@@ -73,6 +82,7 @@ LINK_IN_NAME = re.compile(r"(t\.me|http|www\.|\.com|\.io|@)", re.I)
 
 logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("valkyrion")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # sinon les tokens apparaissent dans les logs
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending (
@@ -115,6 +125,10 @@ ALTER TABLE reports ADD COLUMN IF NOT EXISTS lifted BOOLEAN DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS probation (uid BIGINT PRIMARY KEY, until TIMESTAMPTZ NOT NULL);
 CREATE TABLE IF NOT EXISTS proofs (file_uid TEXT, uid BIGINT, PRIMARY KEY (file_uid, uid));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS verified (uid BIGINT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS clones (
+    owner_id BIGINT PRIMARY KEY, bot_id BIGINT UNIQUE, token TEXT NOT NULL,
+    group_id BIGINT UNIQUE NOT NULL, security TEXT NOT NULL);
 """
 
 
@@ -496,6 +510,9 @@ async def ask_next(ctx, uid: int):
 
 
 async def on_private_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if ctx.user_data.get("step"):
+        await clone_step(update, ctx)
+        return
     uid = update.effective_user.id
     p = await db(ctx).fetchrow("SELECT * FROM pending WHERE uid=$1", uid)
     if not p or p["submitted"] or "questions" not in FEATURES or len(p["answers"]) >= len(QUESTIONS):
@@ -520,18 +537,40 @@ def answers_report(p) -> str:
 def clone_kb(chosen: set) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(f"{'✅' if k in chosen else '⬜'} {label}", callback_data=f"clone:{k}")]
             for k, label in SECURITY_OPTIONS.items()]
-    rows.append([InlineKeyboardButton("🧬 Générer mon bot", callback_data="clone:go")])
+    rows.append([InlineKeyboardButton("➡️ Continuer", callback_data="clone:go")])
     return InlineKeyboardMarkup(rows)
 
 
-def may_clone(uid: int) -> bool:
-    return CLONE_PUBLIC or uid == OWNER_ID
+async def may_clone(ctx, uid: int) -> bool:
+    """Personnes vérifiées encore présentes dans le groupe, et admins."""
+    if IS_CLONE:
+        return False
+    if await is_group_admin(ctx, uid):
+        return True
+    if not await db(ctx).fetchval("SELECT 1 FROM verified WHERE uid=$1", uid):
+        return False
+    try:
+        return in_chat(await ctx.bot.get_chat_member(GROUP_ID, uid))
+    except Exception:
+        return False
+
+
+async def offer_clone(ctx, uid: int):
+    if IS_CLONE:
+        return
+    button = InlineKeyboardButton("🧬 Créer mon clone", callback_data="clone:start")
+    try:
+        await ctx.bot.send_message(uid, "🎉 Vous êtes vérifié ! Voulez-vous créer votre propre bot ?",
+                                   reply_markup=InlineKeyboardMarkup([[button]]))
+    except Exception as e:
+        log.info("offre de clone %s : %s", uid, e)
 
 
 async def cmd_cloner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not may_clone(update.effective_user.id):
-        await update.message.reply_text("⛔ Clonage réservé au créateur.")
+    if not await may_clone(ctx, update.effective_user.id):
+        await update.message.reply_text("⛔ Clonage réservé aux personnes vérifiées.")
         return
+    ctx.user_data.pop("step", None)
     chosen = ctx.user_data["clone"] = set(DEFAULT_SECURITY.split(","))
     await update.message.reply_text("🧬 Choisissez les protections de votre bot :",
                                     reply_markup=clone_kb(chosen))
@@ -539,32 +578,152 @@ async def cmd_cloner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_clone_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if not may_clone(q.from_user.id):
-        await q.answer("Réservé au créateur.", show_alert=True)
+    if not await may_clone(ctx, q.from_user.id):
+        await q.answer("Réservé aux personnes vérifiées.", show_alert=True)
         return
     await q.answer()
     key = q.data.split(":")[1]
     chosen = ctx.user_data.setdefault("clone", set(DEFAULT_SECURITY.split(",")))
+    if key == "go":
+        ctx.user_data["step"] = "token"
+        await q.edit_message_text(
+            "Avant de continuer :\n1. Créez un bot avec @BotFather (/newbot).\n"
+            "2. Ouvrez ce nouveau bot et appuyez sur Démarrer.\n"
+            "3. Ajoutez-le comme administrateur de votre groupe.\n\n"
+            "🔑 Envoyez maintenant son token ici. Il sera confié à l'hébergeur de ce bot : "
+            "n'utilisez qu'un bot créé pour cela.")
+        return
     if key in SECURITY_OPTIONS:
         chosen ^= {key}
-        await q.edit_message_reply_markup(clone_kb(chosen))
+    await q.edit_message_text("🧬 Choisissez les protections de votre bot :",
+                              reply_markup=clone_kb(chosen))
+
+
+async def clone_step(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Assistant : token, puis ID du propriétaire, puis ID du groupe."""
+    msg, uid = update.message, update.effective_user.id
+    text, data = msg.text.strip(), ctx.user_data
+
+    async def say(t):
+        await ctx.bot.send_message(uid, t)
+
+    if text.lower() == "annuler" or not await may_clone(ctx, uid):
+        data.pop("step", None)
+        data.pop("token", None)
+        await say("Clonage annulé.")
         return
-    # Aucun secret ni donnée de ce bot n'est copié : seulement le code
-    config = ("BOT_TOKEN=\nGROUP_ID=\nADMIN_CHAT_ID=\nOWNER_ID=\nDATABASE_URL=\n"
-              f"SECURITY={','.join(k for k in SECURITY_OPTIONS if k in chosen) or 'aucune'}\n")
-    reqs = "python-telegram-bot[job-queue,webhooks]>=22.8,<23\nasyncpg\nPillow>=10.1\n"
-    with open(__file__, "rb") as source:
-        await ctx.bot.send_document(q.from_user.id, source, filename="valkyrion.py")
-    await ctx.bot.send_document(q.from_user.id, reqs.encode(), filename="requirements.txt")
-    await ctx.bot.send_document(q.from_user.id, config.encode(), filename="config.env")
-    await q.edit_message_text(
-        "🧬 Clone prêt.\n1. Créez un bot avec @BotFather.\n2. Créez VOTRE base Neon.\n"
-        "3. Sur Render, ajoutez les variables de config.env remplies.\n"
-        "4. Ajoutez le bot comme admin de votre groupe, puis tapez /diag.")
+    step = data["step"]
+    if step == "token":
+        await delete_msg(ctx, uid, msg.message_id)  # le token ne reste pas dans le chat
+        try:
+            async with Bot(text) as bot:
+                bot_id = bot.id
+        except Exception:
+            await say("❌ Token invalide. Renvoyez-le, ou écrivez « annuler ».")
+            return
+        if bot_id == ctx.bot.id:
+            await say("❌ Ce token est celui du bot principal.")
+            return
+        data.update(token=text, step="owner")
+        await say(f"✅ Bot reconnu. Envoyez votre ID Telegram (le vôtre est {uid}).")
+    elif step == "owner":
+        if text != str(uid):
+            await say(f"❌ Vous ne pouvez inscrire que votre propre ID : {uid}")
+            return
+        data["step"] = "group"
+        await say("Envoyez l'ID de votre groupe (il commence par -100).")
+    else:
+        if not re.fullmatch(r"-100\d+", text) or int(text) == GROUP_ID:
+            await say("❌ ID de groupe invalide (il doit commencer par -100).")
+            return
+        gid = int(text)
+        try:
+            async with Bot(data["token"]) as bot:
+                me = await bot.get_chat_member(gid, bot.id)
+                boss = await bot.get_chat_member(gid, uid)
+                if (me.status != ChatMember.ADMINISTRATOR or not me.can_restrict_members
+                        or not me.can_invite_users or not me.can_delete_messages):
+                    raise ValueError("le bot doit être admin avec bannir, inviter et supprimer")
+                if boss.status != ChatMember.OWNER:
+                    raise ValueError("vous devez être le créateur de ce groupe, hors mode anonyme")
+                await bot.send_message(uid, "🛡 Je suis votre bot de sécurité. Démarrage…")
+                bot_id = bot.id
+        except Exception as e:
+            await say(f"❌ Vérification impossible : {e}\nCorrigez puis renvoyez l'ID du groupe.")
+            return
+        clones = ctx.application.bot_data["clones"]
+        if uid not in clones and len(clones) >= MAX_CLONES:
+            await say("❌ Nombre maximal de clones atteint.")
+            return
+        security = ",".join(k for k in SECURITY_OPTIONS if k in data["clone"]) or "aucune"
+        token = CIPHER.encrypt(data["token"].encode()).decode()
+        try:
+            await db(ctx).execute(
+                "INSERT INTO clones (owner_id, bot_id, token, group_id, security) VALUES ($1,$2,$3,$4,$5) "
+                "ON CONFLICT (owner_id) DO UPDATE SET bot_id=$2, token=$3, group_id=$4, security=$5",
+                uid, bot_id, token, gid, security)
+        except asyncpg.UniqueViolationError:
+            await say("❌ Ce bot ou ce groupe a déjà un clone.")
+            return
+        await stop_clone(ctx.application, uid)
+        clones[uid] = {"token": token, "group_id": gid, "security": security}
+        data.pop("step", None)
+        data.pop("token", None)
+        await start_clone(ctx.application, uid)
+        await say("✅ Clone lancé. Ouvrez-le et tapez /diag. Pour l'arrêter : /stopclone ici.")
+        await notify_admins(ctx, f"🧬 Nouveau clone créé par {who(uid, update.effective_user.full_name)}.")
+
+
+async def start_clone(app, owner: int):
+    c = app.bot_data["clones"][owner]
+    env = dict(os.environ)
+    for key in ("WEBHOOK_URL", "RENDER_EXTERNAL_URL", "CLONE_KEY"):
+        env.pop(key, None)
+    env.update(
+        BOT_TOKEN=CIPHER.decrypt(c["token"].encode()).decode(), GROUP_ID=str(c["group_id"]),
+        ADMIN_CHAT_ID=str(owner), OWNER_ID=str(owner), SECURITY=c["security"],
+        IS_CLONE="1", DB_SCHEMA=f"clone_{owner}",
+        DATABASE_URL=DATABASE_URL.replace("-pooler.", "."))  # connexion directe Neon
+    app.bot_data["procs"][owner] = await asyncio.create_subprocess_exec(
+        sys.executable, os.path.abspath(__file__), env=env)
+
+
+async def stop_clone(app, owner: int):
+    proc = app.bot_data["procs"].pop(owner, None)
+    if proc and proc.returncode is None:
+        proc.terminate()
+        await proc.wait()
+
+
+async def watch_clones(ctx: ContextTypes.DEFAULT_TYPE):
+    """Démarre ou relance les clones (liste en mémoire : Neon n'est pas réveillé)."""
+    for owner in list(ctx.application.bot_data["clones"]):
+        proc = ctx.application.bot_data["procs"].get(owner)
+        if proc is None or proc.returncode is not None:
+            try:
+                await start_clone(ctx.application, owner)
+            except Exception as e:
+                log.error("clone %s : %s", owner, type(e).__name__)
+
+
+async def cmd_stopclone(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/stopclone : son propre clone ; le créateur peut ajouter l'ID d'un autre."""
+    if IS_CLONE:
+        return
+    uid = update.effective_user.id
+    if ctx.args and uid == OWNER_ID and ctx.args[0].isdigit():
+        uid = int(ctx.args[0])
+    ctx.application.bot_data["clones"].pop(uid, None)
+    await stop_clone(ctx.application, uid)
+    await db(ctx).execute("DELETE FROM clones WHERE owner_id=$1", uid)
+    await update.message.reply_text("🛑 Clone arrêté et token effacé.")
 
 
 async def start_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    if ctx.args == ["clone"]:
+        await cmd_cloner(update, ctx)
+        return
     if await is_group_admin(ctx, uid):
         await set_private_menu(ctx.bot, uid)
         await update.message.reply_text("🛡 Valkyrion — tapez /aide pour ouvrir le menu admin.")
@@ -690,6 +849,9 @@ async def on_decision(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     await delete_msg(ctx, GROUP_ID, p["join_msg_id"])
     await db(ctx).execute("DELETE FROM pending WHERE uid=$1", uid)
+    if action == "ok":
+        await db(ctx).execute("INSERT INTO verified (uid) VALUES ($1) ON CONFLICT DO NOTHING", uid)
+        await offer_clone(ctx, uid)
     await q.answer("Fait.")
     await q.edit_message_text(f"{esc(p['name'])} (<code>{uid}</code>) — {verdict}",
                               parse_mode=ParseMode.HTML)
@@ -1721,9 +1883,15 @@ async def post_init(app: Application):
     pool = await asyncpg.create_pool(
         DATABASE_URL, min_size=1, max_size=3,
         statement_cache_size=0,               # requis avec le pooler Neon (pgbouncer)
+        server_settings={"search_path": DB_SCHEMA} if DB_SCHEMA else None,
         max_inactive_connection_lifetime=30)  # évite les connexions mortes après la veille Neon
     app.bot_data["db"] = pool
+    if DB_SCHEMA:
+        await pool.execute(f"CREATE SCHEMA IF NOT EXISTS {DB_SCHEMA}")
     await pool.execute(SCHEMA)
+    app.bot_data["procs"] = {}
+    app.bot_data["clones"] = {} if IS_CLONE else {
+        r["owner_id"]: dict(r) for r in await pool.fetch("SELECT * FROM clones")}
     app.bot_data["next_deadline"] = await pool.fetchval(
         "SELECT min(deadline) FROM pending WHERE NOT submitted")
     log.info("Base Neon prête.")
@@ -1743,6 +1911,8 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
+    for owner in list(app.bot_data.get("procs", {})):
+        await stop_clone(app, owner)
     pool = app.bot_data.get("db")
     if pool:
         await pool.close()
@@ -1758,6 +1928,7 @@ def main():
     app.add_handler(CommandHandler("start", start_private, filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("arnaque", cmd_arnaque))
     app.add_handler(CommandHandler("cloner", cmd_cloner, filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
+    app.add_handler(CommandHandler("stopclone", cmd_stopclone, filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE))
     app.add_handler(CallbackQueryHandler(on_clone_cb, pattern=r"^clone:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE, on_private_text))
     app.add_handler(CommandHandler("deban", cmd_deban))
@@ -1784,9 +1955,10 @@ def main():
 
     app.job_queue.run_repeating(check_expired, interval=30, first=10)
 
+    app.job_queue.run_repeating(watch_clones, interval=60, first=5)
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
     if WEBHOOK_URL:  # Web Service Render
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         app.run_webhook(
             listen="0.0.0.0", port=PORT, url_path=BOT_TOKEN,
             webhook_url=f"{WEBHOOK_URL.rstrip('/')}/{BOT_TOKEN}",
