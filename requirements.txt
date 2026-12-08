@@ -1,0 +1,2 @@
+python-telegram-bot[job-queue,webhooks]==21.6
+asyncpg==0.29.0
