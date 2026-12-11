@@ -275,12 +275,16 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         + ("• " + "\n• ".join(map(esc, why)) if why else "• Rien d'anormal détecté")
         + f"\n⏳ En attente de preuves ({VERIFY_TIMEOUT_MIN} min)."
     )
-    await ctx.bot.send_message(
-        adm, report, parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ Approuver", callback_data=f"ok:{gid}:{uid}"),
-            InlineKeyboardButton("🚫 Bannir", callback_data=f"ban:{gid}:{uid}"),
-        ]]))
+    try:
+        await ctx.bot.send_message(
+            adm, report, parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Approuver", callback_data=f"ok:{gid}:{uid}"),
+                InlineKeyboardButton("🚫 Bannir", callback_data=f"ban:{gid}:{uid}"),
+            ]]))
+    except Exception as e:
+        log.error("❌ Impossible d'écrire dans le chat admin %s : %s "
+                  "(ADMIN_CHAT_ID incorrect, ou le bot n'a pas été démarré/ajouté là-bas)", adm, e)
 
     bot_username = (await ctx.bot.get_me()).username
     msg = await ctx.bot.send_message(
@@ -757,7 +761,14 @@ async def cmd_groupes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if not any([await is_group_admin(ctx, g, update.effective_user.id) for g in GROUPS]):
         return
-    lines = [f"• {esc(await group_name(ctx, g))} — <code>{g}</code>" for g in GROUPS]
+    lines = []
+    for g, a in GROUPS.items():
+        try:
+            await ctx.bot.send_chat_action(a, "typing")
+            etat = "✅ chat admin joignable"
+        except Exception:
+            etat = "❌ chat admin INJOIGNABLE (vérifiez ADMIN_CHAT_ID)"
+        lines.append(f"• {esc(await group_name(ctx, g))} — <code>{g}</code>\n   {etat} (<code>{a}</code>)")
     await update.effective_message.reply_text(
         "🛡 <b>Groupes protégés par Valkyrion</b>\n" + "\n".join(lines),
         parse_mode=ParseMode.HTML)
@@ -811,6 +822,12 @@ async def post_init(app: Application):
     app.bot_data["next_deadline"] = await pool.fetchval(
         "SELECT min(deadline) FROM pending WHERE NOT submitted")
     log.info("Base Neon prête. Groupes protégés : %s", list(GROUPS))
+    for g, a in GROUPS.items():
+        try:
+            await app.bot.send_chat_action(a, "typing")
+            log.info("✅ Chat admin %s joignable (groupe %s)", a, g)
+        except Exception as e:
+            log.error("❌ Chat admin %s INJOIGNABLE pour le groupe %s : %s", a, g, e)
 
 
 async def post_shutdown(app: Application):
