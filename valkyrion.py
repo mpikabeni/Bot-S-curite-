@@ -1,5 +1,5 @@
 """
-VALKYRION v3 - Bot de sécurité Telegram (multi-groupes)
+VALKYRION v4 - Bot de sécurité Telegram (multi-groupes)
 Hébergement : Render  |  Base de données : Neon (Postgres)
 
 Variables d'environnement :
@@ -24,9 +24,11 @@ Un groupe peut avoir son propre chat admin :
     (format  groupe:chat_admin ; sans « :chat_admin » => ADMIN_CHAT_ID)
 """
 import html
+import json
 import logging
 import os
 import re
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
@@ -123,7 +125,22 @@ CREATE TABLE IF NOT EXISTS group_settings (
     allow_private   BOOLEAN,
     admin_chat      BIGINT
 );
+CREATE TABLE IF NOT EXISTS warns (
+    group_id BIGINT NOT NULL,
+    uid      BIGINT NOT NULL,
+    count    INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, uid)
+);
 ALTER TABLE reports ADD COLUMN IF NOT EXISTS group_id BIGINT;
+ALTER TABLE group_settings
+    ADD COLUMN IF NOT EXISTS antiflood BOOLEAN,
+    ADD COLUMN IF NOT EXISTS antifile  BOOLEAN,
+    ADD COLUMN IF NOT EXISTS antiraid  BOOLEAN,
+    ADD COLUMN IF NOT EXISTS newlinks  BOOLEAN,
+    ADD COLUMN IF NOT EXISTS saved_perms TEXT;
+ALTER TABLE members
+    ADD COLUMN IF NOT EXISTS lang TEXT,
+    ADD COLUMN IF NOT EXISTS joined_at TIMESTAMPTZ;
 ALTER TABLE pending
     ADD COLUMN IF NOT EXISTS step TEXT DEFAULT 'channel_photo',
     ADD COLUMN IF NOT EXISTS channel_ref TEXT,
@@ -160,10 +177,11 @@ async def remember(ctx, gid: int, user):
     """Mémorise id/@username pour retrouver quelqu'un via /arnaque @pseudo."""
     if user and not user.is_bot:
         await db(ctx).execute(
-            """INSERT INTO members (group_id, uid, username, name) VALUES ($1,$2,$3,$4)
+            """INSERT INTO members (group_id, uid, username, name, lang) VALUES ($1,$2,$3,$4,$5)
                ON CONFLICT (group_id, uid) DO UPDATE
-               SET username=EXCLUDED.username, name=EXCLUDED.name, seen_at=now()""",
-            gid, user.id, user.username, user.full_name)
+               SET username=EXCLUDED.username, name=EXCLUDED.name, seen_at=now(),
+                   lang=COALESCE(EXCLUDED.lang, members.lang)""",
+            gid, user.id, user.username, user.full_name, user.language_code)
 
 
 async def is_group_admin(ctx, gid: int, user_id: int) -> bool:
@@ -214,12 +232,13 @@ def risk_label(score: int) -> str:
 
 async def lock_user(ctx, gid: int, uid: int):
     await ctx.bot.restrict_chat_member(
-        gid, uid, permissions=ChatPermissions(all_permissions=False))
+        gid, uid, permissions=ChatPermissions.no_permissions())
 
 
 async def unlock_user(ctx, gid: int, uid: int):
     chat = await ctx.bot.get_chat(gid)
-    perms = chat.permissions or ChatPermissions(
+    saved = (await settings(ctx, gid))["saved_perms"]  # groupe verrouillé par /lock
+    perms = (ChatPermissions.de_json(json.loads(saved), ctx.bot) if saved else chat.permissions) or ChatPermissions(
         can_send_messages=True, can_send_polls=True, can_send_other_messages=True,
         can_add_web_page_previews=True, can_invite_users=True)
     await ctx.bot.restrict_chat_member(gid, uid, permissions=perms)
@@ -245,6 +264,18 @@ async def refresh_next_deadline(ctx):
         "SELECT min(deadline) FROM pending WHERE NOT submitted")
 
 
+# clé : (libellé, activé par défaut)
+PROTECTIONS = {
+    "antiflood": ("Anti-flood", True),
+    "antifile": ("Bloquer les fichiers dangereux", True),
+    "antiraid": ("Anti-raid", True),
+    "newlinks": ("Bloquer les liens des nouveaux (24 h)", False),
+}
+FLOOD_MAX, FLOOD_SECONDS, FLOOD_MUTE_MIN = 6, 8, 10
+RAID_JOINS, RAID_SECONDS, RAID_LOCK_MIN = 8, 60, 10
+DANGEROUS_FILE = re.compile(r"\.(apk|xapk|exe|msi|bat|cmd|scr|com|pif|vbs|js|jar|ps1|lnk)$", re.I)
+
+
 async def settings(ctx, gid: int) -> dict:
     """Réglages d'un groupe : valeurs choisies par les admins en privé, sinon défauts Render."""
     row = await db(ctx).fetchrow("SELECT * FROM group_settings WHERE group_id=$1", gid)
@@ -255,6 +286,8 @@ async def settings(ctx, gid: int) -> dict:
         "allow_private": ALLOW_PRIVATE_CHANNEL if r.get("allow_private") is None
                          else r["allow_private"],
         "admin_chat": r.get("admin_chat") or GROUPS[gid],
+        **{k: default if r.get(k) is None else r[k] for k, (_, default) in PROTECTIONS.items()},
+        "saved_perms": r.get("saved_perms"),
     }
 
 
@@ -285,7 +318,16 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if await is_group_admin(ctx, gid, uid):
         return
 
+    if cfg["antiraid"] and await raid_check(ctx, gid, adm):
+        try:
+            await kick(ctx, gid, uid, ban=False)  # expulsion simple : il pourra revenir
+        except Exception as e:
+            log.warning("anti-raid %s/%s: %s", gid, uid, e)
+        return
+
     await remember(ctx, gid, user)
+    await db(ctx).execute(
+        "UPDATE members SET joined_at=$3 WHERE group_id=$1 AND uid=$2", gid, uid, cmu.date)
     await lock_user(ctx, gid, uid)  # mute immédiat
 
     score, why = await analyze_user(ctx, gid, user)
@@ -294,6 +336,7 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"🛡 <b>Valkyrion — Nouveau membre</b>\n"
         f"🏷 Groupe : <b>{esc(await group_name(ctx, gid))}</b>\n"
         f"👤 {esc(user.full_name)} ({esc(uname)})\n🆔 <code>{uid}</code>\n"
+        f"🌐 Langue de l'appli : {esc(user.language_code or 'inconnue')}\n"
         f"📊 Risque : {risk_label(score)} (score {score})\n"
         + ("• " + "\n• ".join(map(esc, why)) if why else "• Rien d'anormal détecté")
         + f"\n⏳ En attente de preuves ({cfg['timeout_min']} min)."
@@ -659,6 +702,325 @@ async def resolve_group(ctx, update: Update, args: list[str]) -> tuple[int | Non
     return None, args
 
 
+def anonymous_admin(update: Update) -> bool:
+    """Admin qui écrit en mode « anonyme » dans son groupe."""
+    sc = update.effective_message.sender_chat
+    return bool(sc and sc.id == update.effective_chat.id and sc.id in GROUPS)
+
+
+async def command_context(ctx, update: Update):
+    """Vérifie le groupe et les droits. Retourne (gid, args), ou (None, []) avec explication."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not allowed_chat(update):
+        return None, []
+    gid, args = await resolve_group(ctx, update, list(ctx.args or []))
+    if gid is None:
+        if update.effective_chat.type == "private" and not await my_groups(ctx, user.id):
+            await msg.reply_text("Réservé aux admins des groupes protégés.")
+        else:
+            await msg.reply_text(
+                "Précisez le groupe, par exemple : /ban ID_GROUPE @pseudo\n"
+                "/groupes affiche les identifiants.")
+        return None, []
+    if not anonymous_admin(update) and not await is_group_admin(ctx, gid, user.id):
+        await msg.reply_text("⛔ Commande réservée aux admins du groupe.")
+        return None, []
+    return gid, args
+
+
+async def find_target(ctx, update: Update, gid: int, args: list[str]):
+    """Personne visée : réponse à son message, mention, @pseudo ou ID.
+    Retourne (id, nom, pseudo, reste_des_arguments, message_visé)."""
+    msg = update.effective_message
+    in_group = update.effective_chat.id == gid
+    r = msg.reply_to_message
+    # Dans un groupe à sujets, un message « répond » techniquement à la création du sujet.
+    if r and not r.forum_topic_created:
+        user = r.from_user
+        if not in_group:  # message transféré : on vise son auteur d'origine
+            origin = r.forward_origin
+            user = getattr(origin, "sender_user", None) if origin else user
+        elif r.sender_chat:
+            user = None
+        if user:
+            await remember(ctx, gid, user)
+            return user.id, user.full_name, user.username, args, r
+        return None, None, None, args, r
+
+    for e, text in msg.parse_entities(["text_mention"]).items():
+        u = e.user
+        rest = " ".join(args).replace(text, "", 1).split()
+        return u.id, u.full_name, u.username, rest, None
+
+    if not args:
+        return None, None, None, args, None
+    key, rest = args[0], args[1:]
+    if key.isdigit():
+        row = await db(ctx).fetchrow(
+            "SELECT * FROM members WHERE group_id=$1 AND uid=$2", gid, int(key))
+        if row:
+            return row["uid"], row["name"], row["username"], rest, None
+        return int(key), "inconnu", None, rest, None
+    if key.startswith("@"):
+        row = await db(ctx).fetchrow(
+            "SELECT * FROM members WHERE group_id=$1 AND lower(username)=lower($2) "
+            "ORDER BY seen_at DESC LIMIT 1", gid, key[1:])
+        if row:
+            return row["uid"], row["name"], row["username"], rest, None
+    return None, None, None, args, None
+
+
+NOT_FOUND = (
+    "❓ Personne introuvable. Répondez à son message, ou donnez son ID.\n"
+    "Un @pseudo ne marche que si la personne a déjà écrit dans le groupe "
+    "(ou y est entrée) depuis que le bot est là.")
+
+
+def explain(error: Exception) -> str:
+    e = str(error).lower()
+    if "not enough rights" in e or "chat_admin_required" in e:
+        return ("le bot n'a pas le droit. Mettez-le admin avec « Bannir des utilisateurs » "
+                "et « Supprimer des messages ».")
+    if "user is an administrator" in e or "can't remove chat owner" in e:
+        return "cette personne est admin du groupe."
+    if "participant_id_invalid" in e or "user not found" in e:
+        return "Telegram ne trouve pas cet utilisateur (vérifiez l'ID)."
+    if "supergroup" in e:
+        return "action possible seulement dans un supergroupe."
+    return str(error)
+
+
+async def moderation_target(ctx, update: Update):
+    """Partie commune des commandes de modération."""
+    gid, args = await command_context(ctx, update)
+    if gid is None:
+        return None
+    tid, name, uname, rest, target_msg = await find_target(ctx, update, gid, args)
+    if tid is None:
+        await update.effective_message.reply_text(NOT_FOUND)
+        return None
+    if tid == ctx.bot.id or tid == update.effective_user.id or await is_group_admin(ctx, gid, tid):
+        await update.effective_message.reply_text("Impossible : cette personne est admin (ou c'est vous / le bot).")
+        return None
+    return gid, tid, name, rest, target_msg
+
+
+async def forget_pending(ctx, gid: int, tid: int):
+    p = await db(ctx).fetchrow(
+        "DELETE FROM pending WHERE group_id=$1 AND uid=$2 RETURNING join_msg_id", gid, tid)
+    if p:
+        await delete_msg(ctx, gid, p["join_msg_id"])
+
+
+async def done(ctx, update: Update, gid: int, text: str):
+    where = "" if update.effective_chat.id == gid else f"\n🏷 {esc(await group_name(ctx, gid))}"
+    await update.effective_message.reply_text(text + where, parse_mode=ParseMode.HTML)
+
+
+def who(tid: int, name: str) -> str:
+    return f"<a href='tg://user?id={tid}'>{esc(name)}</a> (<code>{tid}</code>)"
+
+
+async def cmd_ban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = await moderation_target(ctx, update)
+    if not t:
+        return
+    gid, tid, name, rest, _ = t
+    try:
+        await kick(ctx, gid, tid, ban=True)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Ban échoué : {explain(e)}")
+        return
+    await forget_pending(ctx, gid, tid)
+    reason = f"\n📝 {esc(' '.join(rest))}" if rest else ""
+    await done(ctx, update, gid, f"🔨 {who(tid, name)} banni.{reason}")
+
+
+async def cmd_kick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = await moderation_target(ctx, update)
+    if not t:
+        return
+    gid, tid, name, _, _ = t
+    try:
+        member = await ctx.bot.get_chat_member(gid, tid)
+        if member.status in (ChatMember.LEFT, ChatMember.BANNED):
+            await update.effective_message.reply_text("Cette personne n'est pas dans le groupe.")
+            return
+        await kick(ctx, gid, tid, ban=False)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Expulsion échouée : {explain(e)}")
+        return
+    await forget_pending(ctx, gid, tid)
+    await done(ctx, update, gid, f"👢 {who(tid, name)} expulsé (il peut revenir).")
+
+
+async def cmd_mute(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/mute @pseudo [30m|2h|1j]  (sans durée : jusqu'à /unmute)."""
+    t = await moderation_target(ctx, update)
+    if not t:
+        return
+    gid, tid, name, rest, _ = t
+    until, label = None, "jusqu'à /unmute"
+    if rest:
+        m = re.fullmatch(r"(\d{1,3})([mhjd])", rest[0].lower())
+        if not m or int(m.group(1)) == 0:
+            await update.effective_message.reply_text("Durée non reconnue. Exemples : 30m, 2h, 1j.")
+            return
+        n, unit = int(m.group(1)), m.group(2)
+        delta = {"m": timedelta(minutes=n), "h": timedelta(hours=n)}.get(unit, timedelta(days=n))
+        if delta > timedelta(days=365):
+            await update.effective_message.reply_text("Durée trop longue (365 jours maximum).")
+            return
+        until, label = datetime.now(timezone.utc) + delta, f"pendant {rest[0]}"
+    try:
+        await ctx.bot.restrict_chat_member(
+            gid, tid, permissions=ChatPermissions.no_permissions(), until_date=until)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Mute échoué : {explain(e)}")
+        return
+    await done(ctx, update, gid, f"🔇 {who(tid, name)} réduit au silence {label}.")
+
+
+async def cmd_unmute(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = await moderation_target(ctx, update)
+    if not t:
+        return
+    gid, tid, name, _, _ = t
+    try:
+        await unlock_user(ctx, gid, tid)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Échec : {explain(e)}")
+        return
+    await forget_pending(ctx, gid, tid)
+    await done(ctx, update, gid, f"🔊 {who(tid, name)} peut de nouveau écrire.")
+
+
+async def cmd_warn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """3 avertissements = bannissement."""
+    t = await moderation_target(ctx, update)
+    if not t:
+        return
+    gid, tid, name, rest, _ = t
+    n = await db(ctx).fetchval(
+        """INSERT INTO warns (group_id, uid, count) VALUES ($1,$2,1)
+           ON CONFLICT (group_id, uid) DO UPDATE SET count = warns.count + 1
+           RETURNING count""", gid, tid)
+    reason = f"\n📝 {esc(' '.join(rest))}" if rest else ""
+    if n < 3:
+        await done(ctx, update, gid, f"⚠️ {who(tid, name)} averti ({n}/3).{reason}")
+        return
+    try:
+        await kick(ctx, gid, tid, ban=True)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ 3/3 atteint mais ban échoué : {explain(e)}")
+        return
+    await forget_pending(ctx, gid, tid)
+    await db(ctx).execute("DELETE FROM warns WHERE group_id=$1 AND uid=$2", gid, tid)
+    await done(ctx, update, gid, f"🔨 {who(tid, name)} banni (3/3 avertissements).{reason}")
+
+
+async def cmd_unwarn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    t = await moderation_target(ctx, update)
+    if not t:
+        return
+    gid, tid, name, _, _ = t
+    await db(ctx).execute("DELETE FROM warns WHERE group_id=$1 AND uid=$2", gid, tid)
+    await done(ctx, update, gid, f"✅ Avertissements de {who(tid, name)} effacés.")
+
+
+async def cmd_del(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """En réponse à un message du groupe : le supprime."""
+    gid, _ = await command_context(ctx, update)
+    if gid is None:
+        return
+    msg = update.effective_message
+    r = msg.reply_to_message
+    if msg.chat_id != gid or not r or r.forum_topic_created:
+        await msg.reply_text("Dans le groupe, répondez au message à supprimer avec /del.")
+        return
+    try:
+        await ctx.bot.delete_message(gid, r.message_id)
+    except Exception as e:
+        await msg.reply_text(f"❌ Suppression échouée : {explain(e)}")
+        return
+    await delete_msg(ctx, gid, msg.message_id)
+
+
+async def cmd_info(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    gid, args = await command_context(ctx, update)
+    if gid is None:
+        return
+    tid, name, uname, _, _ = await find_target(ctx, update, gid, args)
+    if tid is None:
+        await update.effective_message.reply_text(NOT_FOUND)
+        return
+    try:
+        status = (await ctx.bot.get_chat_member(gid, tid)).status
+    except Exception:
+        status = "inconnu"
+    warns = await db(ctx).fetchval(
+        "SELECT count FROM warns WHERE group_id=$1 AND uid=$2", gid, tid) or 0
+    row = await db(ctx).fetchrow(
+        "SELECT lang, joined_at FROM members WHERE group_id=$1 AND uid=$2", gid, tid)
+    lang = (row and row["lang"]) or "inconnue"
+    joined = (f"{row['joined_at']:%d/%m/%Y à %H:%M} UTC" if row and row["joined_at"]
+              else "inconnue (entré avant cette mise à jour)")
+    await done(ctx, update, gid,
+               f"👤 {who(tid, name)}\n{esc('@' + uname if uname else 'pas de @username')}\n"
+               f"Statut : {esc(status)}\n📅 Entré dans le groupe : {joined}\n"
+               f"🌐 Langue de l'appli : {esc(lang)}\nAvertissements : {warns}/3")
+
+
+async def cmd_diag(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Montre les droits réels du bot dans le groupe."""
+    gid, _ = await command_context(ctx, update)
+    if gid is None:
+        return
+    try:
+        me = await ctx.bot.get_chat_member(gid, ctx.bot.id)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Groupe inaccessible : {explain(e)}")
+        return
+    def ok(attr):
+        return "✅" if getattr(me, attr, False) else "❌"
+    await done(ctx, update, gid,
+               "🩺 <b>Droits du bot</b>\n"
+               f"{'✅' if me.status == ChatMember.ADMINISTRATOR else '❌'} Administrateur\n"
+               f"{ok('can_restrict_members')} Bannir / restreindre\n"
+               f"{ok('can_delete_messages')} Supprimer des messages")
+
+
+HELP = (
+    "🛡 <b>Commandes admin</b>\n"
+    "En répondant au message, ou avec @pseudo / ID :\n"
+    "/ban [raison] — bannir\n/deban — débannir\n/kick — expulser\n"
+    "/mute [30m|2h|1j] — faire taire\n/unmute — rendre la parole\n"
+    "/warn [raison] — avertir (3 = ban)\n/unwarn — effacer les avertissements\n"
+    "/arnaque [raison] — ban, suppression des messages et rapport\n"
+    "/info — fiche d'un membre\n/del — supprimer un message\n"
+    "/lock — fermer le groupe\n/unlock — le rouvrir\n"
+    "/diag — droits du bot\n/groupes — liste des groupes\n/admin — réglages (en privé)\n\n"
+    "En privé avec plusieurs groupes : /ban ID_GROUPE @pseudo")
+
+
+async def cmd_aide(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    gid_ok = allowed_chat(update) and (
+        anonymous_admin(update) or await my_groups(ctx, update.effective_user.id))
+    if gid_ok:
+        await update.effective_message.reply_text(HELP, parse_mode=ParseMode.HTML)
+
+
+async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
+    log.error("Erreur", exc_info=ctx.error)
+    if isinstance(update, Update) and update.effective_message and update.effective_message.text \
+            and update.effective_message.text.startswith("/"):
+        try:
+            await update.effective_message.reply_text(f"❌ Erreur : {explain(ctx.error)}")
+        except Exception:
+            pass
+
+
 async def cmd_arnaque(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """
     Admins uniquement. Dans un groupe protégé ou dans un chat admin :
@@ -670,57 +1032,14 @@ async def cmd_arnaque(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     admin = update.effective_user
     chat_id = update.effective_chat.id
-    if not allowed_chat(update):
-        return
-    args = list(ctx.args or [])
-    gid, args = await resolve_group(ctx, update, args)
+    gid, args = await command_context(ctx, update)
     if gid is None:
-        if update.effective_chat.type == "private" and not await my_groups(ctx, admin.id):
-            return
-        await msg.reply_text(
-            "Précisez le groupe : /arnaque ID_GROUPE @pseudo [raison] "
-            "(ou utilisez la commande dans le groupe concerné). /groupes affiche les identifiants.")
-        return
-    if not await is_group_admin(ctx, gid, admin.id):
         return
     adm = (await settings(ctx, gid))["admin_chat"]
 
-    tid = tname = tuser = None
-    evidence_msg = None
-    r = msg.reply_to_message
-    if r:
-        evidence_msg = r
-        tu = r.from_user
-        fo = getattr(r, "forward_origin", None)
-        if fo is not None and getattr(fo, "sender_user", None):
-            tu = fo.sender_user
-        if tu:
-            tid, tname, tuser = tu.id, tu.full_name, tu.username
-    else:
-        for e in (msg.entities or []):
-            if e.type == "text_mention" and e.user:
-                tid, tname, tuser = e.user.id, e.user.full_name, e.user.username
-                break
-        if tid is None and args:
-            key = args.pop(0)
-            row = None
-            if key.lstrip("-").isdigit():
-                tid = int(key)
-                row = await db(ctx).fetchrow(
-                    "SELECT * FROM members WHERE group_id=$1 AND uid=$2", gid, tid)
-            else:
-                row = await db(ctx).fetchrow(
-                    "SELECT * FROM members WHERE group_id=$1 AND lower(username)=lower($2)",
-                    gid, key.lstrip("@"))
-            if row:
-                tid, tname, tuser = row["uid"], row["name"], row["username"]
-            elif tid is not None:
-                tname = "inconnu"
+    tid, tname, tuser, args, evidence_msg = await find_target(ctx, update, gid, args)
     if tid is None:
-        await msg.reply_text(
-            "Utilisation : répondez au message de l'arnaqueur avec /arnaque [raison],\n"
-            "ou /arnaque @pseudo [raison] / /arnaque ID [raison].\n"
-            "(Le @pseudo doit avoir déjà écrit dans ce groupe, sinon utilisez l'ID ou répondez à son message.)")
+        await msg.reply_text(NOT_FOUND)
         return
     if tid == admin.id or await is_group_admin(ctx, gid, tid):
         await msg.reply_text("Impossible : cette personne est admin.")
@@ -770,6 +1089,8 @@ async def cmd_arnaque(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"Scam report\nUser ID: {tid}\nUsername: {uname}\nName: {tname}\n"
         f"Reason: {reason}\n" + (f"Message: {evidence}\n" if evidence else "")
     )
+    if not banned_in:
+        await msg.reply_text("❌ Ban échoué. Tapez /diag pour vérifier les droits du bot.")
     await ctx.bot.send_message(
         adm,
         f"🚨 <b>Arnaque #{rid}</b> — "
@@ -790,25 +1111,20 @@ async def cmd_arnaque(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_deban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/deban ID : annule un bannissement. Chat admin partagé : /deban ID_GROUPE ID."""
-    chat_id = update.effective_chat.id
-    if not allowed_chat(update):
-        return
-    gid, args = await resolve_group(ctx, update, list(ctx.args or []))
+    """/deban @pseudo | ID, ou en réponse à un message."""
+    gid, args = await command_context(ctx, update)
     if gid is None:
-        if update.effective_chat.type == "private" and not await my_groups(
-                ctx, update.effective_user.id):
-            return
-        await update.effective_message.reply_text(
-            "Précisez le groupe : /deban ID_GROUPE ID, ou utilisez la commande dans le groupe.")
         return
-    if not await is_group_admin(ctx, gid, update.effective_user.id):
+    tid, name, _, _, _ = await find_target(ctx, update, gid, args)
+    if tid is None:
+        await update.effective_message.reply_text(NOT_FOUND)
         return
-    if not args or not args[0].lstrip("-").isdigit():
-        await update.effective_message.reply_text("Utilisation : /deban ID")
+    try:
+        await ctx.bot.unban_chat_member(gid, tid, only_if_banned=True)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Échec : {explain(e)}")
         return
-    await ctx.bot.unban_chat_member(gid, int(args[0]), only_if_banned=True)
-    await update.effective_message.reply_text(f"✅ Débanni de « {await group_name(ctx, gid)} ».")
+    await done(ctx, update, gid, f"✅ {who(tid, name)} n'est plus banni.")
 
 
 async def cmd_groupes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -834,7 +1150,8 @@ async def cmd_groupes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ───────────────────── ADMINISTRATION EN MESSAGE PRIVÉ ─────────────────────
-_SETTING_COLUMNS = {"min_subscribers", "timeout_min", "allow_private", "admin_chat"}
+_SETTING_COLUMNS = {"min_subscribers", "timeout_min", "allow_private", "admin_chat",
+                    "saved_perms", *PROTECTIONS}
 
 
 async def set_setting(ctx, gid: int, col: str, val):
@@ -874,6 +1191,8 @@ async def panel(ctx, gid: int, single: bool):
         [_btn("📩 Recevoir les rapports ICI", f"cfg:{gid}:here")],
         [_btn("↩️ Remettre le chat admin par défaut", f"cfg:{gid}:reset")],
     ]
+    for key, (label, _) in PROTECTIONS.items():
+        rows.append([_btn(f"{'✅' if cfg[key] else '❌'} {label}", f"cfg:{gid}:tog:{key}")])
     if not single:
         rows.append([_btn("⬅️ Mes groupes", "cfg:list")])
     return text, InlineKeyboardMarkup(rows)
@@ -928,6 +1247,8 @@ async def on_cfg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                               max(5, min(120, cfg["timeout_min"] + int(p[3]))))
         elif act == "priv":
             await set_setting(ctx, gid, "allow_private", not cfg["allow_private"])
+        elif act == "tog" and p[3] in PROTECTIONS:
+            await set_setting(ctx, gid, p[3], not cfg[p[3]])
         elif act == "here":
             await set_setting(ctx, gid, "admin_chat", q.message.chat.id)
         elif act == "reset":
@@ -943,6 +1264,107 @@ async def on_cfg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass  # contenu identique : rien à mettre à jour
     await q.answer("✅ Enregistré" if len(p) > 2 and p[2] != "open" else None)
+
+
+# ───────────────────── PROTECTIONS ─────────────────────
+async def alert(ctx, gid: int, text: str):
+    try:
+        await ctx.bot.send_message(
+            (await settings(ctx, gid))["admin_chat"],
+            f"🛡 [{esc(await group_name(ctx, gid))}] {text}", parse_mode=ParseMode.HTML)
+    except Exception as e:
+        log.warning("alerte %s: %s", gid, e)
+
+
+async def raid_check(ctx, gid: int, adm: int) -> bool:
+    """Vrai si trop d'arrivées à la fois : les nouveaux sont expulsés quelques minutes."""
+    now = datetime.now(timezone.utc)
+    until = ctx.application.bot_data.setdefault("raid_until", {})
+    if gid in until and now < until[gid]:
+        return True
+    joins = ctx.application.bot_data.setdefault("joins", defaultdict(deque))[gid]
+    joins.append(now)
+    while joins and (now - joins[0]).total_seconds() > RAID_SECONDS:
+        joins.popleft()
+    if len(joins) < RAID_JOINS:
+        return False
+    until[gid] = now + timedelta(minutes=RAID_LOCK_MIN)
+    joins.clear()
+    await alert(ctx, gid, f"🚨 <b>Raid détecté</b> : les nouvelles arrivées sont expulsées "
+                          f"pendant {RAID_LOCK_MIN} min. /lock pour fermer aussi le groupe.")
+    return True
+
+
+async def protect(update: Update, ctx, gid: int):
+    msg, user = update.effective_message, update.effective_message.from_user
+    cfg = await settings(ctx, gid)
+    tag = f"<b>{esc(user.full_name)}</b> (<code>{user.id}</code>)"
+
+    doc = msg.document
+    if cfg["antifile"] and doc and DANGEROUS_FILE.search(doc.file_name or ""):
+        await delete_msg(ctx, gid, msg.message_id)
+        await alert(ctx, gid, f"Fichier dangereux supprimé ({esc(doc.file_name)}), envoyé par {tag}.")
+        return
+
+    if cfg["newlinks"]:
+        types = ["url", "text_link"]
+        has_link = msg.parse_entities(types) or msg.parse_caption_entities(types)
+        if has_link and await db(ctx).fetchval(
+                "SELECT 1 FROM members WHERE group_id=$1 AND uid=$2 "
+                "AND joined_at > now() - interval '24 hours'", gid, user.id):
+            await delete_msg(ctx, gid, msg.message_id)
+            await alert(ctx, gid, f"Lien d'un nouveau membre supprimé : {tag}.")
+            return
+
+    if cfg["antiflood"] and not update.edited_message:
+        now = msg.date
+        hist = ctx.application.bot_data.setdefault("flood", defaultdict(deque))[(gid, user.id)]
+        album = msg.media_group_id
+        if not (album and any(a == album for _, _, a in hist)):  # un album compte pour 1
+            hist.append((now, msg.message_id, album))
+        while hist and (now - hist[0][0]).total_seconds() > FLOOD_SECONDS:
+            hist.popleft()
+        if len(hist) >= FLOOD_MAX:
+            ids = [m for _, m, _ in hist]
+            hist.clear()
+            try:
+                await ctx.bot.restrict_chat_member(
+                    gid, user.id, permissions=ChatPermissions.no_permissions(),
+                    until_date=now + timedelta(minutes=FLOOD_MUTE_MIN))
+            except Exception as e:
+                log.warning("flood %s/%s: %s", gid, user.id, e)
+                return
+            for m in ids:
+                await delete_msg(ctx, gid, m)
+            await alert(ctx, gid, f"Flood : {tag} réduit au silence {FLOOD_MUTE_MIN} min.")
+
+
+async def cmd_lock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Seuls les admins peuvent écrire."""
+    gid, _ = await command_context(ctx, update)
+    if gid is None:
+        return
+    if (await settings(ctx, gid))["saved_perms"]:
+        await done(ctx, update, gid, "🔒 Le groupe est déjà verrouillé. /unlock pour rouvrir.")
+        return
+    perms = (await ctx.bot.get_chat(gid)).permissions
+    await ctx.bot.set_chat_permissions(gid, ChatPermissions.no_permissions())
+    if perms:
+        await set_setting(ctx, gid, "saved_perms", json.dumps(perms.to_dict()))
+    await done(ctx, update, gid, "🔒 Groupe verrouillé : seuls les admins peuvent écrire.")
+
+
+async def cmd_unlock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    gid, _ = await command_context(ctx, update)
+    if gid is None:
+        return
+    saved = (await settings(ctx, gid))["saved_perms"]
+    if not saved:
+        await done(ctx, update, gid, "Le groupe n'a pas été verrouillé par /lock.")
+        return
+    await ctx.bot.set_chat_permissions(gid, ChatPermissions.de_json(json.loads(saved), ctx.bot))
+    await set_setting(ctx, gid, "saved_perms", None)
+    await done(ctx, update, gid, "🔓 Groupe rouvert.")
 
 
 # ───────────────────── SURVEILLANCE DES GROUPES ─────────────────────
@@ -962,7 +1384,11 @@ async def on_group_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if await db(ctx).fetchval(
             "SELECT 1 FROM pending WHERE group_id=$1 AND uid=$2", gid, uid):
         await delete_msg(ctx, gid, msg.message_id)
-    # Liens, transferts et discussions sur les arnaques : AUCUNE restriction.
+        return
+    if msg.sender_chat:  # admin anonyme ou canal lié
+        return
+    await protect(update, ctx, gid)
+    # Les discussions sur les arnaques restent libres.
 
 
 async def on_foreign_chat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1017,8 +1443,15 @@ def main():
     app.add_handler(ChatMemberHandler(on_foreign_chat, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(on_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CommandHandler("start", start_private, filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("arnaque", cmd_arnaque))
-    app.add_handler(CommandHandler("deban", cmd_deban))
+    for names, fn in (
+        ("arnaque", cmd_arnaque), ("ban", cmd_ban), (["deban", "unban"], cmd_deban),
+        ("kick", cmd_kick), ("mute", cmd_mute), ("unmute", cmd_unmute),
+        ("warn", cmd_warn), ("unwarn", cmd_unwarn), ("del", cmd_del),
+        ("info", cmd_info), ("diag", cmd_diag), ("lock", cmd_lock), ("unlock", cmd_unlock), (["aide", "help"], cmd_aide),
+    ):
+        # UpdateType.MESSAGE : modifier un ancien message ne relance pas la commande
+        app.add_handler(CommandHandler(names, fn, filters.UpdateType.MESSAGE))
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler("groupes", cmd_groupes))
     app.add_handler(CommandHandler("admin", cmd_admin, filters.ChatType.PRIVATE))
     app.add_handler(CallbackQueryHandler(on_cfg, pattern=r"^(cfg:|noop$)"))
