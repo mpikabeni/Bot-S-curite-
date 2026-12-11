@@ -78,6 +78,9 @@ LINK_IN_NAME = re.compile(r"(t\.me|http|www\.|\.com|\.io|@)", re.I)
 
 logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("valkyrion")
+# httpx écrit l'URL complète des requêtes Telegram, token compris : on coupe ces logs.
+for _noisy in ("httpx", "httpcore", "apscheduler"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending (
