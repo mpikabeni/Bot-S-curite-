@@ -16,6 +16,8 @@ Variables d'environnement :
     MIN_SUBSCRIBERS (optionnel) abonnés minimum du canal exigé. Défaut : 9000 (~10 k).
     ALLOW_PRIVATE_CHANNEL (optionnel) 1 = accepter un canal privé (non vérifiable). Défaut : 0.
     VERIFY_TIMEOUT_MIN (optionnel) minutes pour finir la vérification. Défaut : 15.
+    (Ces 3 valeurs ne sont que des DÉFAUTS : chaque admin peut les régler par groupe
+     avec /admin en message privé avec le bot. Les réglages sont gardés dans Neon.)
 
 Un groupe peut avoir son propre chat admin :
     GROUP_IDS=-1001111111111:-1009999999999,-1002222222222
@@ -113,6 +115,13 @@ CREATE TABLE IF NOT EXISTS reports (
     reason          TEXT,
     evidence        TEXT,
     created_at      TIMESTAMPTZ DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS group_settings (
+    group_id        BIGINT PRIMARY KEY,
+    min_subscribers INT,
+    timeout_min     INT,
+    allow_private   BOOLEAN,
+    admin_chat      BIGINT
 );
 ALTER TABLE reports ADD COLUMN IF NOT EXISTS group_id BIGINT;
 ALTER TABLE pending
@@ -236,13 +245,27 @@ async def refresh_next_deadline(ctx):
         "SELECT min(deadline) FROM pending WHERE NOT submitted")
 
 
+async def settings(ctx, gid: int) -> dict:
+    """Réglages d'un groupe : valeurs choisies par les admins en privé, sinon défauts Render."""
+    row = await db(ctx).fetchrow("SELECT * FROM group_settings WHERE group_id=$1", gid)
+    r = dict(row) if row else {}
+    return {
+        "min_subscribers": r.get("min_subscribers") or MIN_SUBSCRIBERS,
+        "timeout_min": r.get("timeout_min") or VERIFY_TIMEOUT_MIN,
+        "allow_private": ALLOW_PRIVATE_CHANNEL if r.get("allow_private") is None
+                         else r["allow_private"],
+        "admin_chat": r.get("admin_chat") or GROUPS[gid],
+    }
+
+
 # ───────────────────── ARRIVÉE D'UN MEMBRE ─────────────────────
 async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cmu = update.chat_member
     gid = cmu.chat.id
     if gid not in GROUPS:
         return
-    adm = GROUPS[gid]
+    cfg = await settings(ctx, gid)
+    adm = cfg["admin_chat"]
     old, new = cmu.old_chat_member.status, cmu.new_chat_member.status
     joined = old in (ChatMember.LEFT, ChatMember.BANNED) and new in (
         ChatMember.MEMBER, ChatMember.RESTRICTED)
@@ -273,7 +296,7 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"👤 {esc(user.full_name)} ({esc(uname)})\n🆔 <code>{uid}</code>\n"
         f"📊 Risque : {risk_label(score)} (score {score})\n"
         + ("• " + "\n• ".join(map(esc, why)) if why else "• Rien d'anormal détecté")
-        + f"\n⏳ En attente de preuves ({VERIFY_TIMEOUT_MIN} min)."
+        + f"\n⏳ En attente de preuves ({cfg['timeout_min']} min)."
     )
     try:
         await ctx.bot.send_message(
@@ -297,7 +320,7 @@ async def on_member_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             url=f"https://t.me/{bot_username}?start=verify")]]),
     )
 
-    deadline = datetime.now(timezone.utc) + timedelta(minutes=VERIFY_TIMEOUT_MIN)
+    deadline = datetime.now(timezone.utc) + timedelta(minutes=cfg["timeout_min"])
     kind, i_id, i_user, i_name = get_inviter(cmu, user)
     await db(ctx).execute(
         """INSERT INTO pending (group_id, uid, name, score, photos, join_msg_id, submitted, deadline,
@@ -332,7 +355,7 @@ async def check_expired(ctx: ContextTypes.DEFAULT_TYPE):
         await db(ctx).execute("DELETE FROM pending WHERE group_id=$1 AND uid=$2", gid, uid)
         if gid in GROUPS:
             await ctx.bot.send_message(
-                GROUPS[gid],
+                (await settings(ctx, gid))["admin_chat"],
                 f"⌛ [{esc(await group_name(ctx, gid))}] <b>{esc(p['name'])}</b> "
                 f"(<code>{uid}</code>) expulsé : preuves non fournies à temps.",
                 parse_mode=ParseMode.HTML)
@@ -403,7 +426,7 @@ async def send_proofs(ctx, p):
     gid, uid = p["group_id"], p["uid"]
     if gid not in GROUPS:
         return
-    adm, gname = GROUPS[gid], await group_name(ctx, gid)
+    adm, gname = (await settings(ctx, gid))["admin_chat"], await group_name(ctx, gid)
     ph = list(p["photos"])[:2]
     try:
         await ctx.bot.send_media_group(adm, [
@@ -446,18 +469,26 @@ async def send_proofs(ctx, p):
 
 async def start_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    rows = await db(ctx).fetch("SELECT step FROM pending WHERE uid=$1 AND NOT submitted", uid)
+    rows = await db(ctx).fetch(
+        "SELECT step, group_id FROM pending WHERE uid=$1 AND NOT submitted", uid)
     if not rows:
         if await db(ctx).fetchval("SELECT 1 FROM pending WHERE uid=$1", uid):
             await update.message.reply_text("✅ Votre dossier est chez les admins. Patientez.")
+            return
+        text, kb = await admin_home(ctx, uid)   # un admin voit son panneau de réglages
+        if text is not None:
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         else:
             await update.message.reply_text("Aucune vérification en cours pour vous.")
         return
+    cfgs = [await settings(ctx, r["group_id"]) for r in rows]
+    need = max(c["min_subscribers"] for c in cfgs)
+    delay = max(c["timeout_min"] for c in cfgs)
     await update.message.reply_text(
         "🛡 <b>Valkyrion — Vérification</b>\n\n"
         "Pour rejoindre le groupe, vous devez être <b>propriétaire d'un canal Telegram "
-        f"d'environ 10 000 abonnés</b> (minimum {_fmt(MIN_SUBSCRIBERS)}).\n\n"
-        f"⏳ Vous avez {VERIFY_TIMEOUT_MIN} minutes pour les 4 étapes.\n"
+        f"d'environ 10 000 abonnés</b> (minimum {_fmt(need)}).\n\n"
+        f"⏳ Vous avez {delay} minutes pour les 4 étapes.\n"
         "⚠️ Toute fausse preuve entraîne un bannissement.\n\n"
         + STEP_TEXT[rows[0]["step"]],
         parse_mode=ParseMode.HTML)
@@ -484,12 +515,16 @@ async def on_private_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_private_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    rows = await db(ctx).fetch("SELECT step FROM pending WHERE uid=$1 AND NOT submitted", uid)
+    rows = await db(ctx).fetch(
+        "SELECT step, group_id FROM pending WHERE uid=$1 AND NOT submitted", uid)
     if not rows:
         return
     step = rows[0]["step"]
     text = (update.message.text or "").strip()
     reply = update.message.reply_text
+    cfgs = [await settings(ctx, r["group_id"]) for r in rows]
+    need = max(c["min_subscribers"] for c in cfgs)          # le plus strict des groupes
+    allow_private = all(c["allow_private"] for c in cfgs)
 
     if step in ("channel_photo", "owner_photo"):
         await reply("📷 Cette étape demande une <b>photo</b>.\n\n" + STEP_TEXT[step],
@@ -504,7 +539,7 @@ async def on_private_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         count, owner = None, None
         if kind == "private":
-            if not ALLOW_PRIVATE_CHANNEL:
+            if not allow_private:
                 await reply("🔒 Les canaux privés ne sont pas acceptés : donnez un canal "
                             "<b>public</b> pour que je vérifie ses abonnés.", parse_mode=ParseMode.HTML)
                 return
@@ -523,9 +558,9 @@ async def on_private_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 await reply("⚠️ Impossible de lire le nombre d'abonnés. Réessayez dans un instant.")
                 return
-            if count < MIN_SUBSCRIBERS:
+            if count < need:
                 await reply(f"❌ Ce canal a <b>{_fmt(count)}</b> abonnés : le minimum est "
-                            f"<b>{_fmt(MIN_SUBSCRIBERS)}</b>. Envoyez un autre canal si vous en avez un.",
+                            f"<b>{_fmt(need)}</b>. Envoyez un autre canal si vous en avez un.",
                             parse_mode=ParseMode.HTML)
                 return
             ref = f"@{chat.username or uname}"
@@ -596,12 +631,27 @@ async def on_decision(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ───────────────────── /arnaque et /deban (ADMINS) ─────────────────────
-def resolve_group(chat_id: int, args: list[str]) -> tuple[int | None, list[str]]:
-    """Dans un groupe : ce groupe. Dans un chat admin : son groupe (ou 1er argument = id du groupe
-    si le chat admin est partagé par plusieurs groupes)."""
-    if chat_id in GROUPS:
-        return chat_id, args
-    linked = [g for g, a in GROUPS.items() if a == chat_id]
+def allowed_chat(update: Update) -> bool:
+    c = update.effective_chat
+    return c.id in GROUPS or c.id in ADMIN_CHATS or c.type == "private"
+
+
+async def resolve_group(ctx, update: Update, args: list[str]) -> tuple[int | None, list[str]]:
+    """Groupe visé par une commande :
+       • écrite dans un groupe protégé  -> ce groupe
+       • écrite en privé               -> votre seul groupe, sinon 1er argument = id du groupe
+       • écrite dans un chat admin     -> son groupe (ou 1er argument si partagé)"""
+    chat = update.effective_chat
+    if chat.id in GROUPS:
+        return chat.id, args
+    if chat.type == "private":
+        mine = await my_groups(ctx, update.effective_user.id)
+        if len(mine) == 1:
+            return mine[0], args
+        if args and args[0].lstrip("-").isdigit() and int(args[0]) in mine:
+            return int(args[0]), args[1:]
+        return None, args
+    linked = [g for g, a in GROUPS.items() if a == chat.id]
     if len(linked) == 1:
         return linked[0], args
     if args and args[0].lstrip("-").isdigit() and int(args[0]) in linked:
@@ -620,18 +670,20 @@ async def cmd_arnaque(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     admin = update.effective_user
     chat_id = update.effective_chat.id
-    if chat_id not in GROUPS and chat_id not in ADMIN_CHATS:
+    if not allowed_chat(update):
         return
     args = list(ctx.args or [])
-    gid, args = resolve_group(chat_id, args)
+    gid, args = await resolve_group(ctx, update, args)
     if gid is None:
+        if update.effective_chat.type == "private" and not await my_groups(ctx, admin.id):
+            return
         await msg.reply_text(
-            "Ce chat admin sert plusieurs groupes. Utilisez la commande dans le groupe concerné, "
-            "ou : /arnaque ID_GROUPE @pseudo [raison]")
+            "Précisez le groupe : /arnaque ID_GROUPE @pseudo [raison] "
+            "(ou utilisez la commande dans le groupe concerné). /groupes affiche les identifiants.")
         return
     if not await is_group_admin(ctx, gid, admin.id):
         return
-    adm = GROUPS[gid]
+    adm = (await settings(ctx, gid))["admin_chat"]
 
     tid = tname = tuser = None
     evidence_msg = None
@@ -733,17 +785,22 @@ async def cmd_arnaque(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
             "🔗 Support Telegram", url="https://telegram.org/support")]]),
     )
+    if update.effective_chat.type == "private" and chat_id != adm:
+        await msg.reply_text("✅ Fait. Le rapport a été envoyé dans votre chat admin.")
 
 
 async def cmd_deban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/deban ID : annule un bannissement. Chat admin partagé : /deban ID_GROUPE ID."""
     chat_id = update.effective_chat.id
-    if chat_id not in GROUPS and chat_id not in ADMIN_CHATS:
+    if not allowed_chat(update):
         return
-    gid, args = resolve_group(chat_id, list(ctx.args or []))
+    gid, args = await resolve_group(ctx, update, list(ctx.args or []))
     if gid is None:
+        if update.effective_chat.type == "private" and not await my_groups(
+                ctx, update.effective_user.id):
+            return
         await update.effective_message.reply_text(
-            "Chat admin partagé : utilisez /deban ID_GROUPE ID, ou la commande dans le groupe.")
+            "Précisez le groupe : /deban ID_GROUPE ID, ou utilisez la commande dans le groupe.")
         return
     if not await is_group_admin(ctx, gid, update.effective_user.id):
         return
@@ -757,12 +814,14 @@ async def cmd_deban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_groupes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/groupes : liste des groupes protégés (admins)."""
     chat_id = update.effective_chat.id
-    if chat_id not in GROUPS and chat_id not in ADMIN_CHATS:
+    if not allowed_chat(update):
         return
-    if not any([await is_group_admin(ctx, g, update.effective_user.id) for g in GROUPS]):
+    mine = await my_groups(ctx, update.effective_user.id)
+    if not mine:
         return
     lines = []
-    for g, a in GROUPS.items():
+    for g in mine:
+        a = (await settings(ctx, g))["admin_chat"]
         try:
             await ctx.bot.send_chat_action(a, "typing")
             etat = "✅ chat admin joignable"
@@ -772,6 +831,118 @@ async def cmd_groupes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🛡 <b>Groupes protégés par Valkyrion</b>\n" + "\n".join(lines),
         parse_mode=ParseMode.HTML)
+
+
+# ───────────────────── ADMINISTRATION EN MESSAGE PRIVÉ ─────────────────────
+_SETTING_COLUMNS = {"min_subscribers", "timeout_min", "allow_private", "admin_chat"}
+
+
+async def set_setting(ctx, gid: int, col: str, val):
+    assert col in _SETTING_COLUMNS
+    await db(ctx).execute(
+        f"""INSERT INTO group_settings (group_id, {col}) VALUES ($1, $2)
+            ON CONFLICT (group_id) DO UPDATE SET {col} = $2""", gid, val)
+
+
+async def my_groups(ctx, uid: int) -> list[int]:
+    """Groupes protégés dont cette personne est admin."""
+    return [g for g in GROUPS if await is_group_admin(ctx, g, uid)]
+
+
+def _btn(label: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(label, callback_data=data)
+
+
+async def panel(ctx, gid: int, single: bool):
+    cfg = await settings(ctx, gid)
+    custom = cfg["admin_chat"] != GROUPS[gid]
+    text = (
+        f"🛡 <b>Réglages — {esc(await group_name(ctx, gid))}</b>\n\n"
+        f"👥 Abonnés minimum du canal : <b>{_fmt(cfg['min_subscribers'])}</b>\n"
+        f"⏳ Délai de vérification : <b>{cfg['timeout_min']} min</b>\n"
+        f"🔒 Canal privé : <b>{'accepté' if cfg['allow_private'] else 'refusé'}</b>\n"
+        f"📩 Rapports et preuves : <b>{'dans un chat privé personnalisé' if custom else 'dans le chat admin par défaut'}</b>\n\n"
+        "Commandes utilisables ici en privé : /arnaque, /deban, /groupes"
+    )
+    rows = [
+        [_btn("➖ 1 000", f"cfg:{gid}:min:-1000"), _btn(f"👥 {_fmt(cfg['min_subscribers'])}", "noop"),
+         _btn("➕ 1 000", f"cfg:{gid}:min:1000")],
+        [_btn("➖ 5 min", f"cfg:{gid}:time:-5"), _btn(f"⏳ {cfg['timeout_min']} min", "noop"),
+         _btn("➕ 5 min", f"cfg:{gid}:time:5")],
+        [_btn(f"🔒 Canal privé : {'accepté' if cfg['allow_private'] else 'refusé'} (changer)",
+              f"cfg:{gid}:priv")],
+        [_btn("📩 Recevoir les rapports ICI", f"cfg:{gid}:here")],
+        [_btn("↩️ Remettre le chat admin par défaut", f"cfg:{gid}:reset")],
+    ]
+    if not single:
+        rows.append([_btn("⬅️ Mes groupes", "cfg:list")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def admin_home(ctx, uid: int):
+    mine = await my_groups(ctx, uid)
+    if not mine:
+        return None, None
+    if len(mine) == 1:
+        return await panel(ctx, mine[0], single=True)
+    rows = [[_btn(await group_name(ctx, g), f"cfg:{g}:open")] for g in mine]
+    return ("🛡 <b>Valkyrion — Administration</b>\nChoisissez le groupe à configurer :",
+            InlineKeyboardMarkup(rows))
+
+
+async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
+    text, kb = await admin_home(ctx, update.effective_user.id)
+    if text is None:
+        await update.message.reply_text("Réservé aux admins des groupes protégés par Valkyrion.")
+        return
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def on_cfg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.data == "noop":
+        await q.answer()
+        return
+    if q.message.chat.type != "private":
+        await q.answer("La configuration se fait uniquement en privé avec le bot.", show_alert=True)
+        return
+    uid = q.from_user.id
+    p = q.data.split(":")
+
+    if p[1] == "list":
+        text, kb = await admin_home(ctx, uid)
+    else:
+        gid = int(p[1])
+        if gid not in GROUPS or not await is_group_admin(ctx, gid, uid):
+            await q.answer("Réservé aux admins de ce groupe.", show_alert=True)
+            return
+        act = p[2]
+        cfg = await settings(ctx, gid)
+        if act == "min":
+            await set_setting(ctx, gid, "min_subscribers",
+                              max(1000, min(1_000_000, cfg["min_subscribers"] + int(p[3]))))
+        elif act == "time":
+            await set_setting(ctx, gid, "timeout_min",
+                              max(5, min(120, cfg["timeout_min"] + int(p[3]))))
+        elif act == "priv":
+            await set_setting(ctx, gid, "allow_private", not cfg["allow_private"])
+        elif act == "here":
+            await set_setting(ctx, gid, "admin_chat", q.message.chat.id)
+        elif act == "reset":
+            await set_setting(ctx, gid, "admin_chat", None)
+        single = len(await my_groups(ctx, uid)) == 1
+        text, kb = await panel(ctx, gid, single=single)
+
+    if text is None:
+        await q.answer("Réservé aux admins.", show_alert=True)
+        return
+    try:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        pass  # contenu identique : rien à mettre à jour
+    await q.answer("✅ Enregistré" if len(p) > 2 and p[2] != "open" else None)
 
 
 # ───────────────────── SURVEILLANCE DES GROUPES ─────────────────────
@@ -849,6 +1020,8 @@ def main():
     app.add_handler(CommandHandler("arnaque", cmd_arnaque))
     app.add_handler(CommandHandler("deban", cmd_deban))
     app.add_handler(CommandHandler("groupes", cmd_groupes))
+    app.add_handler(CommandHandler("admin", cmd_admin, filters.ChatType.PRIVATE))
+    app.add_handler(CallbackQueryHandler(on_cfg, pattern=r"^(cfg:|noop$)"))
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, on_private_photo))
     app.add_handler(MessageHandler(
         filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_private_text))
