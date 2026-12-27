@@ -1,4 +1,0 @@
-python-telegram-bot[job-queue,webhooks]>=22.8,<23
-asyncpg
-Pillow>=10.1
-cryptography
